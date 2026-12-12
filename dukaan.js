@@ -53,7 +53,7 @@ module.exports = function createLink(env, core, Core) {
     if (!link || !link.item) return null;
     const factor = link.factor > 0 ? link.factor : 1;
     // what the customer paid for one pack, GST included
-    const paidEach = (line.total + (line.gst && !line.taxIncl ? line.gst : 0)) / line.qty;
+    const paidEach = ((line.net != null ? line.net : line.total) + (line.gst && !line.taxIncl ? line.gst : 0)) / line.qty; // after any coupon / wallet discount
     return { item: link.item, qty: Math.round(line.qty * factor * 1000) / 1000, price: Math.round(paidEach * 100 / factor) };
   }
   function linesFor(o) {

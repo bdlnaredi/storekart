@@ -28,6 +28,12 @@ const env = {
     const sig = crypto.createHmac('sha256', env.db.secret).update(payload).digest('hex');
     return Buffer.from(`${payload}.${sig}`).toString('base64url');
   },
+  // shoppers (phone + PIN): a separate token so a shopper can never act as staff
+  makeCustToken(c) {
+    const payload = `c-${c.id}.${Date.now() + 180 * 24 * 3600 * 1000}.${c.salt.slice(0, 8)}`;
+    const sig = crypto.createHmac('sha256', env.db.secret).update(payload).digest('hex');
+    return Buffer.from(`${payload}.${sig}`).toString('base64url');
+  },
   saveUpload(dataUrl) {
     const m = /^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/.exec(dataUrl);
     const name = `${env.id()}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`;
@@ -41,7 +47,7 @@ function loadDb() {
   let d;
   try { d = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
   catch (e) { if (e.code !== 'ENOENT') console.error('Could not read db.json, starting fresh:', e.message); d = {}; }
-  d = Object.assign({ config: null, users: [], products: [], orders: [], handovers: [], orderSeq: 1000 }, d);
+  d = Object.assign({ config: null, users: [], products: [], orders: [], handovers: [], coupons: [], customers: [], orderSeq: 1000 }, d);
   if (!d.secret) d.secret = crypto.randomBytes(32).toString('hex');
   // upgrade from v1 (single admin password) to staff accounts
   if (d.admin && !d.users.length) {
@@ -74,6 +80,22 @@ function userIdFromToken(tok) {
     // changing a password (or switching an account off) logs that person out everywhere
     if (!u || u.active === false || Number(exp) < Date.now() || u.salt.slice(0, 8) !== saltPart) return null;
     return uid;
+  } catch { return null; }
+}
+
+function custIdFromToken(tok) {
+  if (!tok) return null;
+  try {
+    const raw = Buffer.from(String(tok), 'base64url').toString();
+    const i = raw.lastIndexOf('.');
+    const payload = raw.slice(0, i), sig = raw.slice(i + 1);
+    const good = crypto.createHmac('sha256', env.db.secret).update(payload).digest('hex');
+    if (sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return null;
+    const [cid, exp, saltPart] = payload.split('.');
+    if (!cid.startsWith('c-')) return null;
+    const c = (env.db.customers || []).find(x => x.id === cid.slice(2));
+    if (!c || Number(exp) < Date.now() || c.salt.slice(0, 8) !== saltPart) return null;
+    return c.id;
   } catch { return null; }
 }
 
@@ -167,24 +189,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     const ip = req.socket.remoteAddress;
-    if (p === '/api/login') {
-      const r = loginFails.get(ip);
+    const isLogin = p === '/api/login' || p === '/api/customer/login';
+    if (isLogin) {
+      const r = loginFails.get(ip + p);
       if (r && r.count >= 8 && Date.now() - r.at < 10 * 60 * 1000) return send(res, 429, { error: 'Too many wrong attempts. Try again in 10 minutes.' });
     }
     const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readBody(req) : {};
     try {
-      const out = core.handle({ method: req.method, path: p, body, userId });
-      if (p === '/api/login') loginFails.delete(ip);
-      return send(res, req.method === 'POST' && (p === '/api/orders' || p === '/api/products' || p === '/api/users') ? 201 : 200, out);
+      const custId = custIdFromToken(req.headers['x-customer']);
+      const out = core.handle({ method: req.method, path: p, body, userId, custId });
+      if (isLogin) loginFails.delete(ip + p);
+      return send(res, req.method === 'POST' && (p === '/api/orders' || p === '/api/products' || p === '/api/users' || p === '/api/coupons' || p === '/api/customer/register') ? 201 : 200, out);
     } catch (e) {
       // not a StoreKart login: if linked, it may be a Dukaan cashier's name + PIN (or the Dukaan owner)
       if (p === '/api/login' && e.status === 401) {
         try {
           const u = await link.loginViaDukaan(String(body.username || ''), String(body.password || ''));
-          if (u) { loginFails.delete(ip); return send(res, 200, { token: env.makeToken(u), user: core.publicUser(u) }); }
+          if (u) { loginFails.delete(ip + p); return send(res, 200, { token: env.makeToken(u), user: core.publicUser(u) }); }
         } catch (e2) { if (e2.local) throw e2; } // Dukaan said no (or is down): it's simply a wrong login
-        const r = loginFails.get(ip) || { count: 0 }; loginFails.set(ip, { count: r.count + 1, at: Date.now() });
       }
+      if (isLogin && e.status === 401) { const r = loginFails.get(ip + p) || { count: 0 }; loginFails.set(ip + p, { count: r.count + 1, at: Date.now() }); }
       throw e;
     }
   } catch (e) {

@@ -26,6 +26,7 @@ const CAN = {
   assign:   ['admin', 'owner', 'manager'],   // choose delivery boy
   pack:     ['admin', 'owner', 'manager', 'cashier'], // packing / ready / hand over for pickup & dine-in
   payment:  ['admin', 'owner', 'manager', 'cashier'],
+  offers:   ['admin', 'owner', 'manager'],   // coupons & automatic offers
 };
 // cash handover: who each role can give collected cash to (owner/admin receive; they record bank deposits)
 const CASH_TO = {
@@ -77,6 +78,65 @@ function storeIsOpen(cfg, now = new Date()) {
   return o <= c ? mins >= o && mins <= c : mins >= o || mins <= c;
 }
 
+// ---------------- quick commerce (Blinkit / Instamart style) ----------------
+// Switched on in Settings → Quick commerce. Delivery radius around the store, an ETA in minutes,
+// express or scheduled delivery, a small-cart fee, coupons, wallet cashback and referrals.
+const QUICK_DEFAULTS = {
+  enabled: false,
+  storeGeo: null,          // { lat, lng } of the shop — the radius and ETA are measured from here
+  radiusKm: 3,             // only deliver this far (0 = no limit)
+  baseMin: 10,             // packing + leaving the shop
+  perKmMin: 3,             // riding time per km
+  express: true,           // "Delivery in 14 minutes"
+  scheduled: true,         // customer can pick a time slot instead
+  smallCartBelow: 99,      // small cart fee below this item total (0 = never)
+  smallCartFee: 15,
+  autoAccept: true,        // confirm orders without waiting for the manager
+  autoAssign: true,        // give each order to the next free delivery boy
+  batch: 1,                // orders one delivery boy can carry together
+  banners: [
+    { emoji: '⚡', title: 'Groceries in minutes', sub: 'Fresh fruits, dairy & daily needs', color: '#0c8a3e', cat: '' },
+    { emoji: '🥛', title: 'Morning essentials', sub: 'Milk, bread, eggs & more', color: '#1d4ed8', cat: 'Dairy & Bakery' },
+    { emoji: '🍿', title: 'Snack time', sub: 'Chips, namkeen & cold drinks', color: '#c2410c', cat: 'Snacks' },
+  ],
+  catIcons: {},            // category → emoji or image url for the category tiles
+  wallet: { enabled: true, cashbackPct: 2, maxUsePct: 50 },
+  referral: { enabled: true, reward: 50, friendReward: 50 },
+};
+function quickCfg(cfg) {
+  const q = (cfg && cfg.quick) || {};
+  return Object.assign({}, QUICK_DEFAULTS, q, {
+    wallet: Object.assign({}, QUICK_DEFAULTS.wallet, q.wallet),
+    referral: Object.assign({}, QUICK_DEFAULTS.referral, q.referral),
+    banners: Array.isArray(q.banners) ? q.banners : QUICK_DEFAULTS.banners,
+    catIcons: Object.assign({}, q.catIcons),
+  });
+}
+const quickOn = cfg => !!(cfg && cfg.quick && cfg.quick.enabled);
+const phone10 = v => String(v || '').replace(/\D/g, '').slice(-10);
+
+// "₹50 off on orders above ₹299" — shown to customers
+function couponTitle(c) {
+  const what = c.kind === 'pct' ? `${c.value}% off${c.maxOff ? ` up to ₹${rs(c.maxOff)}` : ''}` : c.kind === 'flat' ? `₹${rs(c.value)} off` : 'Free delivery';
+  return c.title || `${what}${c.minOrder ? ` on orders above ₹${rs(c.minOrder)}` : ''}${c.firstOrder ? ' (first order)' : ''}`;
+}
+// ctx: { subtotal, mode, pastOrders, usedByMe }
+function evalCoupon(c, ctx) {
+  if (!c || c.active === false) return { ok: false, reason: 'This coupon is not valid.' };
+  if (c.expires && new Date(c.expires + 'T23:59:59+05:30') < new Date()) return { ok: false, reason: 'This coupon has expired.' };
+  if (c.maxUses && (c.uses || 0) >= c.maxUses) return { ok: false, reason: 'This coupon has been fully used.' };
+  if (c.firstOrder && ctx.pastOrders > 0) return { ok: false, reason: `${c.code} is only for your first order.` };
+  if (c.perUser && (ctx.usedByMe || 0) >= c.perUser) return { ok: false, reason: `You have already used ${c.code}.` };
+  if (c.kind === 'freedel' && ctx.mode !== 'delivery') return { ok: false, reason: 'Free delivery coupons are for delivery orders.' };
+  if (c.minOrder && ctx.subtotal < c.minOrder) return { ok: false, reason: `Add ₹${rs(money(c.minOrder - ctx.subtotal))} more to use ${c.code}.` };
+  let off = 0;
+  if (c.kind === 'pct') { off = money(ctx.subtotal * c.value / 100); if (c.maxOff) off = Math.min(off, c.maxOff); }
+  else if (c.kind === 'flat') off = Math.min(money(c.value), ctx.subtotal);
+  return { ok: true, code: c.code, title: couponTitle(c), off: money(off), freeDelivery: c.kind === 'freedel' };
+}
+// items in a combo pack: [{ p, qty }]
+const comboParts = (p, products) => (p && p.combo || []).map(c => ({ p: products.find(x => x.id === c.productId), qty: c.qty })).filter(c => c.p);
+
 // GST within the state: CGST and SGST are each (rate ÷ 2)% of the taxable value, rounded separately,
 // so they are always the same. Total GST = CGST + SGST.
 //   price includes GST:  taxable = amount ÷ (1 + rate%)   e.g. ₹104 @5% → CGST 2.48 + SGST 2.48, taxable 99.04
@@ -89,7 +149,9 @@ function gstParts(amount, rate, inclusive) {
 }
 
 // Prices are always calculated from the product list, never trusted from the browser.
-function priceCart(cfg, products, items, mode, strict) {
+// opts: { discount: ₹ off the items (coupon + wallet), freeDelivery }
+function priceCart(cfg, products, items, mode, strict, opts) {
+  opts = opts || {};
   const lines = [];
   for (const it of Array.isArray(items) ? items.slice(0, 100) : []) {
     const p = products.find(x => x.id === it.productId);
@@ -97,6 +159,9 @@ function priceCart(cfg, products, items, mode, strict) {
     if (strict && !p.inStock) fail(409, `${p.name} is out of stock.`);
     const qty = Math.min(999, Math.max(1, Math.floor(num(it.qty, 1))));
     if (strict && p.stock != null && p.stock < qty) fail(409, `Only ${p.stock} of ${p.name} left.`);
+    if (strict) for (const c of comboParts(p, products)) {
+      if (!c.p.inStock || (c.p.stock != null && c.p.stock < c.qty * qty)) fail(409, `${p.name}: ${c.p.name} is out of stock.`);
+    }
     let unit = p.price, variant = null;
     if (p.variants && p.variants.length) {
       const v = p.variants.find(v => v.name === it.variant) || p.variants[0];
@@ -108,21 +173,36 @@ function priceCart(cfg, products, items, mode, strict) {
     const addons = (Array.isArray(it.addons) ? it.addons : []).map(n => (p.addons || []).find(a => a.name === n)).filter(Boolean).map(a => ({ name: a.name, price: a.price }));
     unit = money(unit + addons.reduce((s, a) => s + a.price, 0));
     const line = { productId: p.id, name: p.name, image: p.image || '', emoji: p.emoji || '', variant, option2, addons, unitPrice: unit, qty, total: money(unit * qty), note: str(it.note, 200), hsn: p.hsn || '' };
+    if (p.combo && p.combo.length) line.combo = true;
     // GST per item: its own rate and "price includes GST" choice, or the store's default
     const t = (cfg && cfg.tax) || {};
     if (t.enabled) {
-      const rate = p.gstRate != null && p.gstRate !== '' ? num(p.gstRate) : num(t.rate);
-      const incl = p.taxInclusive === true || p.taxInclusive === false ? p.taxInclusive : t.inclusive !== false;
-      Object.assign(line, { gstRate: rate, taxIncl: incl }, gstParts(line.total, rate, incl));
+      line.gstRate = p.gstRate != null && p.gstRate !== '' ? num(p.gstRate) : num(t.rate);
+      line.taxIncl = p.taxInclusive === true || p.taxInclusive === false ? p.taxInclusive : t.inclusive !== false;
     }
     lines.push(line);
   }
   const subtotal = money(lines.reduce((s, l) => s + l.total, 0));
+  // coupon / wallet discount is shared out over the items, so GST is charged on the discounted price
+  const want = Math.min(money(opts.discount), subtotal);
+  let left = want;
+  lines.forEach((l, i) => {
+    if (want > 0) {
+      const share = i === lines.length - 1 ? left : money(want * l.total / subtotal);
+      l.disc = money(Math.min(share, l.total, left)); left = money(left - l.disc);
+      l.net = money(l.total - l.disc);
+    }
+    if (l.gstRate != null) Object.assign(l, gstParts(l.net != null ? l.net : l.total, l.gstRate, l.taxIncl));
+  });
+  const discount = money(lines.reduce((s, l) => s + (l.disc || 0), 0));
   const d = (cfg && cfg.delivery) || {};
   let deliveryFee = 0;
-  if (mode === 'delivery') deliveryFee = d.freeAbove && subtotal >= d.freeAbove ? 0 : money(d.fee);
+  if (mode === 'delivery' && !opts.freeDelivery) deliveryFee = d.freeAbove && subtotal >= d.freeAbove ? 0 : money(d.fee);
   // packing charge only when switched on in Settings, and never for dine-in
   const packing = lines.length && cfg.packingEnabled && mode !== 'dinein' ? money(cfg.packingCharge || 0) : 0;
+  // quick commerce: small cart fee on tiny delivery orders
+  const q = quickCfg(cfg);
+  const smallCart = !opts.noSmallCart && quickOn(cfg) && mode === 'delivery' && lines.length && q.smallCartBelow && subtotal < q.smallCartBelow ? money(q.smallCartFee) : 0;
   // GST on delivery and packing charges — already INCLUDED in the amounts set in Settings (the customer pays the same).
   // Delivery: 18% by default; packing: same as the food rate.
   const charges = [];
@@ -131,6 +211,7 @@ function priceCart(cfg, products, items, mode, strict) {
     const chg = (kind, name, amount, rate, sac) => { if (amount > 0) charges.push(Object.assign({ kind, name, amount, gstRate: rate, taxIncl: true, sac: sac || '' }, gstParts(amount, rate, true))); };
     chg('delivery', 'Delivery charge', deliveryFee, t.deliveryRate != null && t.deliveryRate !== '' ? num(t.deliveryRate) : 18, t.deliverySac);
     chg('packing', 'Packing charge', packing, t.packingRate != null && t.packingRate !== '' ? num(t.packingRate) : num(t.rate), t.packingSac);
+    chg('smallcart', 'Small cart fee', smallCart, t.deliveryRate != null && t.deliveryRate !== '' ? num(t.deliveryRate) : 18, t.deliverySac);
   }
   // tax = GST added on top of prices; taxIncluded = GST already inside prices (shown for information)
   const tax = money(lines.reduce((s, l) => s + (l.gst && !l.taxIncl ? l.gst : 0), 0));
@@ -142,7 +223,7 @@ function priceCart(cfg, products, items, mode, strict) {
   }
   // within the state: GST is split half CGST, half SGST
   const taxBreakup = Object.values(byRate).sort((a, b) => a.rate - b.rate);
-  return { lines, charges, subtotal, deliveryFee, packing, tax, taxIncluded, taxBreakup, total: money(subtotal + deliveryFee + packing + tax) };
+  return { lines, charges, subtotal, discount, deliveryFee, packing, smallCart, tax, taxIncluded, taxBreakup, total: money(subtotal - discount + deliveryFee + packing + smallCart + tax) };
 }
 
 // ---------------- the store ----------------
@@ -167,7 +248,9 @@ function createCore(env) {
       stock: p.stock === '' || p.stock == null ? null : Math.max(0, Math.floor(num(p.stock))),
       featured: !!p.featured,
       veg: p.veg === true ? true : p.veg === false ? false : null,
-      variants: Array.isArray(p.variants) ? p.variants.slice(0, 30).map(v => ({ name: str(v.name, 40), price: money(v.price), inStock: v.inStock !== false, link: cleanLink(v.link) })).filter(v => v.name) : [],
+      variants: Array.isArray(p.variants) ? p.variants.slice(0, 30).map(v => ({ name: str(v.name, 40), price: money(v.price), inStock: v.inStock !== false, link: cleanLink(v.link), barcode: str(v.barcode, 40).replace(/\s/g, '') })).filter(v => v.name) : [],
+      barcode: str(p.barcode, 40).replace(/\s/g, ''),   // for scanning while packing
+      combo: Array.isArray(p.combo) ? p.combo.slice(0, 12).map(c => ({ productId: str(c.productId, 40), qty: Math.max(1, Math.floor(num(c.qty, 1))) })).filter(c => c.productId && c.productId !== existing.id) : [],
       link: cleanLink(p.link), // Dukaan item this product is (when the two apps are linked)
       options2: Array.isArray(p.options2) ? p.options2.map(o => str(o, 40)).filter(Boolean).slice(0, 30) : [],
       addons: Array.isArray(p.addons) ? p.addons.slice(0, 30).map(a => ({ name: str(a.name, 40), price: money(a.price) })).filter(a => a.name) : [],
@@ -179,7 +262,145 @@ function createCore(env) {
     };
   }
 
-  const publicUser = u => u && ({ id: u.id, name: u.name, username: u.username, phone: u.phone || '', role: u.role, active: u.active !== false, createdAt: u.createdAt, fromDukaan: !!u.ext });
+  const publicUser = u => u && ({ id: u.id, name: u.name, username: u.username, phone: u.phone || '', role: u.role, active: u.active !== false, createdAt: u.createdAt, fromDukaan: !!u.ext, onDuty: u.onDuty !== false });
+
+  // ---------- stock (combo packs take stock from the items inside them) ----------
+  function stockItems(l) {
+    const P = db().products, p = P.find(x => x.id === l.productId);
+    if (!p) return [];
+    const parts = comboParts(p, P);
+    return parts.length ? parts.map(c => ({ p: c.p, qty: c.qty * l.qty })) : [{ p, qty: l.qty }];
+  }
+  function takeStock(lines) { for (const l of lines) for (const { p, qty } of stockItems(l)) if (p.stock != null) { p.stock = Math.max(0, p.stock - qty); if (!p.stock) p.inStock = false; } }
+  function giveStock(lines) { for (const l of lines) for (const { p, qty } of stockItems(l)) if (p.stock != null) { p.stock += qty; p.inStock = true; } }
+
+  // ---------- customer accounts (phone + PIN): wallet, referral, saved addresses ----------
+  const custs = () => (db().customers = db().customers || []);
+  const custById = id => custs().find(c => c.id === id);
+  const publicCust = c => c && ({ id: c.id, phone: c.phone, name: c.name, wallet: money(c.wallet), ledger: (c.ledger || []).slice(0, 50), addresses: c.addresses || [], refCode: c.refCode, referred: !!c.referredBy, createdAt: c.createdAt });
+  function credit(c, amount, text, orderId) {
+    c.wallet = money(num(c.wallet) + amount);
+    c.ledger = c.ledger || []; c.ledger.unshift({ at: nowIso(), amount: money(Math.abs(amount)) * Math.sign(amount), text, orderId: orderId || null });
+    if (c.ledger.length > 200) c.ledger.length = 200;
+  }
+  function cleanAddress(a) {
+    let geo = null;
+    if (a.geo && Math.abs(num(a.geo.lat, 999)) <= 90 && Math.abs(num(a.geo.lng, 999)) <= 180) geo = { lat: num(a.geo.lat), lng: num(a.geo.lng) };
+    return { id: str(a.id, 20) || env.id(), label: str(a.label, 20) || 'Home', address: str(a.address, 500), landmark: str(a.landmark, 120), pincode: str(a.pincode, 10), geo };
+  }
+
+  // ---------- quick commerce ----------
+  const isRider = u => u.role === 'delivery' && u.active !== false;
+  const onDuty = u => isRider(u) && u.onDuty !== false;
+  // a busy shop: more waiting orders than delivery boys adds a few minutes
+  function extraMinutes() {
+    const D = db(), riders = D.users.filter(onDuty).length || 1;
+    const waiting = D.orders.filter(o => o.mode === 'delivery' && ['new', 'accepted', 'preparing', 'ready'].includes(o.status)).length;
+    return Math.max(0, Math.ceil((waiting - riders) / riders)) * 5;
+  }
+  function serviceFor(geo) {
+    const q = quickCfg(db().config), extra = extraMinutes();
+    if (!q.storeGeo) return { ok: true, etaMin: q.baseMin + extra, distanceKm: null };
+    if (!geo) return { ok: false, needGeo: true, reason: 'Please share your location so we can check delivery to you.' };
+    const km = Math.round(distanceM(q.storeGeo, geo) / 100) / 10;
+    if (q.radiusKm && km > q.radiusKm) return { ok: false, distanceKm: km, reason: `Sorry, we deliver only within ${q.radiusKm} km of the store — you are ${km} km away. You can still pick up from the store.` };
+    return { ok: true, distanceKm: km, etaMin: Math.round(q.baseMin + km * q.perKmMin + extra) };
+  }
+  const cleanGeo = g => g && Math.abs(num(g.lat, 999)) <= 90 && Math.abs(num(g.lng, 999)) <= 180 ? { lat: num(g.lat), lng: num(g.lng) } : null;
+
+  // full price for a cart: items, best/typed coupon, wallet, delivery check — used by the checkout and by placing the order
+  function quote(b, cust, strict) {
+    const D = db(), cfg = D.config, q = quickCfg(cfg), mode = b.mode;
+    const base = priceCart(cfg, D.products, b.items, mode, strict);
+    const phone = cust ? cust.phone : phone10((b.customer || {}).phone || b.phone);
+    const past = phone ? D.orders.filter(o => o.status !== 'cancelled' && phone10(o.customer.phone) === phone) : [];
+    const ctx = c => ({ subtotal: base.subtotal, mode, pastOrders: past.length, usedByMe: past.filter(o => o.coupon && o.coupon.code === c.code).length });
+    const coupons = D.coupons || [];
+    let coupon = null, couponMsg = '';
+    const worth = r => r.off + (r.freeDelivery ? base.deliveryFee : 0);
+    const code = str(b.coupon, 30).toUpperCase();
+    if (code) {
+      const c = coupons.find(x => x.code === code);
+      const r = c ? evalCoupon(c, ctx(c)) : { ok: false, reason: `“${code}” is not a valid coupon.` };
+      if (r.ok) coupon = r; else couponMsg = r.reason;
+    } else {
+      for (const c of coupons.filter(x => x.auto)) { const r = evalCoupon(c, ctx(c)); if (r.ok && worth(r) > 0 && (!coupon || worth(r) > worth(coupon))) coupon = Object.assign(r, { auto: true }); }
+    }
+    const balance = cust ? money(cust.wallet) : 0;
+    let walletUse = 0;
+    if (quickOn(cfg) && q.wallet.enabled && cust && b.useWallet && balance > 0) walletUse = money(Math.max(0, Math.min(balance, Math.floor((base.subtotal - (coupon ? coupon.off : 0)) * q.wallet.maxUsePct / 100))));
+    const priced = coupon || walletUse ? priceCart(cfg, D.products, b.items, mode, false, { discount: (coupon ? coupon.off : 0) + walletUse, freeDelivery: !!(coupon && coupon.freeDelivery) }) : base;
+    const service = quickOn(cfg) && mode === 'delivery' ? serviceFor(cleanGeo((b.customer || {}).geo || b.geo)) : null;
+    return { priced, coupon, couponMsg, walletUse, walletBalance: balance, service };
+  }
+
+  // give waiting delivery orders to free delivery boys: fewest orders first, then whoever has waited longest
+  function assignPending() {
+    const D = db(), cfg = D.config;
+    if (!quickOn(cfg) || !quickCfg(cfg).autoAssign) return;
+    const maxPer = Math.max(1, Math.floor(num(quickCfg(cfg).batch, 1)));
+    const riders = D.users.filter(onDuty);
+    if (!riders.length) return;
+    const mine = r => D.orders.filter(x => x.assignedTo && x.assignedTo.id === r.id && !['delivered', 'cancelled'].includes(x.status));
+    const lastDone = r => D.orders.reduce((t, x) => x.assignedTo && x.assignedTo.id === r.id && x.status === 'delivered' ? Math.max(t, Date.parse(x.updatedAt)) : t, 0);
+    const waiting = D.orders.filter(o => o.mode === 'delivery' && !o.assignedTo && ['accepted', 'preparing', 'ready'].includes(o.status)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    for (const o of waiting) {
+      const free = riders.filter(r => { const m = mine(r); return m.length < maxPer && !m.some(x => x.status === 'out'); })
+        .sort((a, b) => mine(a).length - mine(b).length || lastDone(a) - lastDone(b));
+      if (!free.length) break;
+      const r = free[0];
+      o.assignedTo = { id: r.id, name: r.name, phone: r.phone || '' };
+      o.rider = null; o.trail = []; o.sharing = false;
+      log(o, null, { text: `${r.name} will deliver your order (assigned automatically)`, pub: `${r.name} will deliver your order` });
+      env.emit('assigned', { id: o.id, number: o.number, riderId: r.id });
+    }
+  }
+
+  // cashback and referral rewards go into the wallet once an order is delivered
+  function rewards(o) {
+    const cfg = db().config;
+    if (!quickOn(cfg) || !o.customerId || o.rewarded) return;
+    const c = custById(o.customerId); if (!c) return;
+    const q = quickCfg(cfg);
+    o.rewarded = true;
+    if (q.wallet.enabled && q.wallet.cashbackPct > 0) {
+      const cb = Math.floor((o.subtotal - (o.discount || 0)) * q.wallet.cashbackPct / 100);
+      if (cb > 0) { credit(c, cb, `${q.wallet.cashbackPct}% cashback on order #${o.number}`, o.id); o.cashback = cb; }
+    }
+    if (q.referral.enabled && c.referredBy && !c.refDone) {
+      c.refDone = true;
+      const r = custById(c.referredBy);
+      if (r && q.referral.reward > 0) credit(r, q.referral.reward, `Referral reward — ${c.name} got their first order`);
+      if (q.referral.friendReward > 0) credit(c, q.referral.friendReward, 'Reward for joining with a friend’s code');
+    }
+  }
+
+  function cleanCoupon(b, ex = {}) {
+    const code = str(b.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length < 3) fail(400, 'Coupon code needs at least 3 letters or numbers.');
+    if ((db().coupons || []).some(c => c.code === code && c.id !== ex.id)) fail(409, `Coupon ${code} already exists.`);
+    const kind = ['pct', 'flat', 'freedel'].includes(b.kind) ? b.kind : 'flat';
+    const value = kind === 'freedel' ? 0 : money(b.value);
+    if (kind !== 'freedel' && !(value > 0)) fail(400, 'Enter how much the coupon takes off.');
+    if (kind === 'pct' && value > 90) fail(400, 'A percentage coupon can be at most 90%.');
+    return {
+      id: ex.id || env.id(), code, kind, value, title: str(b.title, 80),
+      maxOff: kind === 'pct' ? money(b.maxOff) : 0, minOrder: money(b.minOrder),
+      firstOrder: !!b.firstOrder, perUser: Math.max(0, Math.floor(num(b.perUser))), maxUses: Math.max(0, Math.floor(num(b.maxUses))),
+      expires: /^\d{4}-\d{2}-\d{2}$/.test(b.expires || '') ? b.expires : '',
+      auto: !!b.auto, visible: b.visible !== false, active: b.active !== false,
+      uses: ex.uses || 0, createdAt: ex.createdAt || nowIso(),
+    };
+  }
+  const offerOpen = c => c.active !== false && !(c.expires && new Date(c.expires + 'T23:59:59+05:30') < new Date()) && !(c.maxUses && (c.uses || 0) >= c.maxUses);
+
+  // keep the original prices when an item is taken out of an order while packing
+  function repriceOrder(o, lines) {
+    const fake = lines.map((l, k) => ({ id: 'L' + k, name: l.name, price: l.unitPrice, variants: [], options2: [], addons: [], inStock: true, stock: null, hsn: l.hsn, image: l.image, emoji: l.emoji, gstRate: l.gstRate, taxInclusive: l.taxIncl }));
+    const pr = priceCart(db().config, fake, lines.map((l, k) => ({ productId: 'L' + k, qty: l.qty, note: l.note })), o.mode, false, { discount: o.discount || 0, freeDelivery: !!(o.coupon && o.coupon.freeDelivery), noSmallCart: !o.smallCart });
+    pr.lines.forEach((nl, k) => { const ol = lines[k]; Object.assign(nl, { productId: ol.productId, variant: ol.variant, option2: ol.option2, addons: ol.addons, combo: ol.combo }); if (!ol.combo) delete nl.combo; });
+    return pr;
+  }
 
   function makeUser(b, existing) {
     const u = existing || { id: env.id(), createdAt: nowIso(), active: true };
@@ -242,21 +463,35 @@ function createCore(env) {
     if (!ok) fail(403, `Your role (${ROLES[user.role].label}) can't do that.`);
     if (s === 'out' && o.mode !== 'delivery') fail(400, 'Only delivery orders go out for delivery.');
     if (s === 'cancelled') {
-      for (const l of o.lines) { const p = db().products.find(x => x.id === l.productId); if (p && p.stock != null) { p.stock += l.qty; p.inStock = true; } }
+      giveStock(o.lines);
+      // wallet money and the coupon go back to the customer
+      if (!o.refunded) {
+        o.refunded = true;
+        const c = o.customerId && custById(o.customerId);
+        if (c && o.walletUsed) credit(c, o.walletUsed, `Refund for cancelled order #${o.number}`, o.id);
+        const cp = o.coupon && (db().coupons || []).find(x => x.code === o.coupon.code);
+        if (cp && cp.uses) cp.uses--;
+      }
     }
     o.status = s;
     const bt = db().config.businessType;
     let text = `${statusName(s, o.mode, bt)} — by ${who(user)}`, pub = statusName(s, o.mode, bt);
     if (s === 'out' && o.assignedTo) text = pub = `Out for delivery with ${o.assignedTo.name}`;
     if (s === 'delivered' && o.mode === 'delivery') { text = `Delivered by ${o.assignedTo ? o.assignedTo.name : who(user)}`; pub = o.assignedTo ? `Delivered by ${o.assignedTo.name}` : 'Delivered'; }
+    if (s === 'delivered' && o.promiseAt) { const mins = Math.max(1, Math.round((Date.now() - Date.parse(o.createdAt)) / 60000)); o.tookMin = mins; if (o.mode === 'delivery') pub += ` in ${mins} min`; }
     log(o, user, { status: s, text, pub });
     if (s === 'delivered' || s === 'cancelled') o.sharing = false;
+    if (s === 'delivered') rewards(o);
+    if (['accepted', 'delivered', 'cancelled'].includes(s)) assignPending();
   }
 
   function handle(req) {
     const m = req.method, p = req.path, b = req.body || {};
     const D = db();
     const user = req.userId ? D.users.find(u => u.id === req.userId && u.active !== false) || null : null;
+    const cust = req.custId ? custById(req.custId) || null : null;   // shopper signed in with phone + PIN
+    const needCust = () => { if (!cust) fail(401, 'Please log in with your mobile number.'); };
+    D.coupons = D.coupons || [];
     const need = perm => { if (!user) fail(401, 'Please log in again.'); if (perm && !can(user, perm)) fail(403, `Your role (${ROLES[user.role].label}) can't do that.`); };
     let mm;
 
@@ -270,6 +505,8 @@ function createCore(env) {
       D.users = [admin];
       D.config = Object.assign({ acceptingOrders: true, timezone: 'Asia/Kolkata', currency: '₹' }, b.config || {});
       D.products = (Array.isArray(b.products) ? b.products : []).map(x => cleanProduct(x));
+      D.coupons = []; D.customers = [];
+      for (const c of Array.isArray(b.coupons) ? b.coupons : []) D.coupons.push(cleanCoupon(c));
       env.save(true);
       return { token: env.makeToken(admin), user: publicUser(admin) };
     }
@@ -337,12 +574,100 @@ function createCore(env) {
     if (p === '/api/reset' && m === 'POST') {
       need('reset');
       if (!checkPw(user, b.password)) fail(401, 'Wrong password.');
-      D.config = null; D.users = []; D.products = []; D.orders = []; D.handovers = []; D.orderSeq = 1000;
+      D.config = null; D.users = []; D.products = []; D.orders = []; D.handovers = []; D.orderSeq = 1000; D.coupons = []; D.customers = [];
       env.save(true); return { ok: true };
     }
     if (p === '/api/export' && m === 'GET') {
       need('export');
-      return { config: D.config, products: D.products, orders: D.orders, handovers: D.handovers || [], users: D.users.map(publicUser), exportedAt: nowIso() };
+      return { config: D.config, products: D.products, orders: D.orders, handovers: D.handovers || [], users: D.users.map(publicUser), coupons: D.coupons, customers: custs().map(c => Object.assign(publicCust(c), { ledger: c.ledger || [] })), exportedAt: nowIso() };
+    }
+
+    // ----- quick commerce: delivery check, price quote, offers -----
+    if (p === '/api/serviceable' && m === 'POST') {
+      if (!D.config) fail(400, 'Store is not set up yet.');
+      if (!quickOn(D.config)) return { ok: true, etaMin: null };
+      return serviceFor(cleanGeo(b.geo));
+    }
+    if (p === '/api/quote' && m === 'POST') {
+      if (!D.config) fail(400, 'Store is not set up yet.');
+      const r = quote(b, cust, false);
+      return Object.assign({}, r.priced, { coupon: r.coupon, couponMsg: r.couponMsg, walletUse: r.walletUse, walletBalance: r.walletBalance, service: r.service });
+    }
+    if (p === '/api/offers' && m === 'GET') {
+      return D.coupons.filter(c => c.visible && offerOpen(c)).map(c => ({ code: c.code, title: couponTitle(c), kind: c.kind, value: c.value, maxOff: c.maxOff, minOrder: c.minOrder, firstOrder: c.firstOrder, auto: c.auto, expires: c.expires }));
+    }
+    if (p === '/api/coupons' && m === 'GET') { need('offers'); return D.coupons; }
+    if (p === '/api/coupons' && m === 'POST') { need('offers'); const c = cleanCoupon(b); D.coupons.unshift(c); env.save(); return c; }
+    if ((mm = p.match(/^\/api\/coupons\/([\w-]+)$/))) {
+      need('offers');
+      const i = D.coupons.findIndex(x => x.id === mm[1]); if (i < 0) fail(404, 'Coupon not found');
+      if (m === 'PUT') { D.coupons[i] = cleanCoupon(Object.assign({}, D.coupons[i], b), D.coupons[i]); env.save(); return D.coupons[i]; }
+      if (m === 'DELETE') { D.coupons.splice(i, 1); env.save(); return { ok: true }; }
+    }
+
+    // ----- shopper accounts -----
+    if (p === '/api/customer/register' && m === 'POST') {
+      const phone = phone10(b.phone), name = str(b.name, 60), pin = String(b.pin || '');
+      if (phone.length !== 10) fail(400, 'Enter your 10-digit mobile number.');
+      if (!name) fail(400, 'Please enter your name.');
+      if (!/^\d{4,6}$/.test(pin)) fail(400, 'Choose a 4 to 6 digit PIN.');
+      if (custs().some(c => c.phone === phone)) fail(409, 'This number already has an account — please log in.');
+      let referredBy = null;
+      const ref = str(b.ref, 20).toUpperCase();
+      if (ref) { const r = custs().find(c => c.refCode === ref); if (!r) fail(400, `Referral code “${ref}” not found.`); referredBy = r.id; }
+      let refCode;
+      do { refCode = (name.toUpperCase().replace(/[^A-Z]/g, '') + 'XXXX').slice(0, 4) + Math.floor(100 + Math.random() * 900); } while (custs().some(c => c.refCode === refCode));
+      const c = Object.assign({ id: env.id(), phone, name, wallet: 0, ledger: [], addresses: [], refCode, referredBy, createdAt: nowIso() }, env.hash(pin));
+      custs().push(c); env.save();
+      return { token: env.makeCustToken(c), customer: publicCust(c) };
+    }
+    if (p === '/api/customer/login' && m === 'POST') {
+      const c = custs().find(x => x.phone === phone10(b.phone));
+      if (!c || !checkPw(c, b.pin)) fail(401, 'Wrong mobile number or PIN.');
+      return { token: env.makeCustToken(c), customer: publicCust(c) };
+    }
+    if (p === '/api/customer/me' && m === 'GET') {
+      needCust();
+      const orders = D.orders.filter(o => o.customerId === cust.id).slice(0, 60).map(o => ({ id: o.id, number: o.number, total: o.total, status: o.status, mode: o.mode, createdAt: o.createdAt, count: o.lines.reduce((s, l) => s + l.qty, 0), productIds: o.lines.map(l => l.productId) }));
+      return Object.assign(publicCust(cust), { orders });
+    }
+    if (p === '/api/customer/me' && m === 'PUT') {
+      needCust();
+      if (b.name != null) cust.name = str(b.name, 60) || cust.name;
+      if (Array.isArray(b.addresses)) cust.addresses = b.addresses.slice(0, 10).map(cleanAddress).filter(a => a.address || a.geo);
+      env.save(); return publicCust(cust);
+    }
+    if (p === '/api/customer/pin' && m === 'POST') {
+      needCust();
+      if (!checkPw(cust, b.current)) fail(401, 'Current PIN is wrong.');
+      if (!/^\d{4,6}$/.test(String(b.next || ''))) fail(400, 'Choose a 4 to 6 digit PIN.');
+      Object.assign(cust, env.hash(String(b.next))); env.save(true);
+      return { token: env.makeCustToken(cust), customer: publicCust(cust) };
+    }
+    if (p === '/api/customers' && m === 'GET') {
+      need('reports');
+      return custs().map(c => { const os = D.orders.filter(o => o.customerId === c.id && o.status !== 'cancelled'); return Object.assign(publicCust(c), { ledger: undefined, orders: os.length, spent: money(os.reduce((s, o) => s + o.total, 0)), referredBy: c.referredBy ? (custById(c.referredBy) || {}).name || '' : '' }); });
+    }
+    if ((mm = p.match(/^\/api\/customers\/([\w-]+)\/wallet$/)) && m === 'POST') {
+      need('settings');
+      const c = custById(mm[1]); if (!c) fail(404, 'Customer not found');
+      const amt = money(Math.abs(num(b.amount))) * (num(b.amount) < 0 ? -1 : 1);
+      if (!amt) fail(400, 'Enter an amount (use minus to take money out).');
+      if (c.wallet + amt < 0) fail(400, `Wallet has only ₹${rs(c.wallet)}.`);
+      credit(c, amt, str(b.note, 100) || (amt > 0 ? `Added by ${user.name}` : `Taken out by ${user.name}`)); env.save();
+      return publicCust(c);
+    }
+
+    // ----- delivery boy: on duty / off duty (only on-duty riders get orders automatically) -----
+    if (p === '/api/duty' && m === 'POST') {
+      need();
+      let u = user;
+      if (b.userId && b.userId !== user.id) { need('assign'); u = D.users.find(x => x.id === b.userId && x.role === 'delivery'); if (!u) fail(404, 'Delivery boy not found'); }
+      else if (user.role !== 'delivery') fail(400, 'Only delivery boys go on duty.');
+      u.onDuty = !!b.on;
+      if (u.onDuty) assignPending();
+      env.save();
+      return publicUser(u);
     }
 
     // ----- products -----
@@ -371,8 +696,9 @@ function createCore(env) {
       if (channel !== 'counter' && !storeIsOpen(cfg)) fail(409, 'Sorry, the store is closed right now.');
       const inStore = channel !== 'online';
       const c = b.customer || {};
-      const name = str(c.name, 80) || (inStore ? (channel === 'kiosk' ? 'Guest' : 'Counter customer') : '');
-      const phone = str(c.phone, 20).replace(/[^\d+]/g, '');
+      const shopper = channel === 'online' ? cust : null;
+      const name = str(c.name, 80) || (shopper ? shopper.name : '') || (inStore ? (channel === 'kiosk' ? 'Guest' : 'Counter customer') : '');
+      const phone = str(c.phone, 20).replace(/[^\d+]/g, '') || (shopper ? shopper.phone : '');
       if (!name) fail(400, 'Please enter your name.');
       if ((!inStore || phone) && phone.replace(/\D/g, '').length < 10) fail(400, 'Please enter a valid 10-digit phone number.');
       const modes = inStore ? ['pickup', 'dinein'].concat(channel === 'counter' && (cfg.modes || []).includes('delivery') ? ['delivery'] : []) : (cfg.modes || ['delivery', 'pickup']);
@@ -382,26 +708,46 @@ function createCore(env) {
       const payments = inStore ? ['cod', 'upi'] : (cfg.payments || ['cod']);
       const payment = payments.includes(b.payment) ? b.payment : payments[0];
       if (payment === 'upi' && !cfg.upiId) { if (!inStore) fail(400, 'UPI is not set up for this store.'); }
-      const priced = priceCart(cfg, D.products, b.items, mode, true);
+      // online orders get coupons, wallet and (quick commerce) the delivery-radius check
+      const qt = channel === 'online' ? quote(Object.assign({}, b, { mode }), shopper, true) : null;
+      const priced = qt ? qt.priced : priceCart(cfg, D.products, b.items, mode, true);
       if (!priced.lines.length) fail(400, 'Your cart is empty.');
+      if (qt && str(b.coupon) && !qt.coupon) fail(400, qt.couponMsg || 'That coupon can’t be used.');
       const d = cfg.delivery || {};
       if (mode === 'delivery' && d.minOrder && priced.subtotal < d.minOrder) fail(400, `Minimum order for delivery is ₹${d.minOrder}.`);
-      for (const l of priced.lines) { const pr = D.products.find(x => x.id === l.productId); if (pr.stock != null) { pr.stock = Math.max(0, pr.stock - l.qty); if (!pr.stock) pr.inStock = false; } }
-      let geo = null;
-      if (c.geo && Math.abs(num(c.geo.lat, 999)) <= 90 && Math.abs(num(c.geo.lng, 999)) <= 180) geo = { lat: num(c.geo.lat), lng: num(c.geo.lng) };
+      const quick = quickOn(cfg) && channel === 'online' && mode === 'delivery', q = quickCfg(cfg);
+      if (quick && !qt.service.ok) fail(400, qt.service.reason);
+      let speed = null;
+      if (quick) {
+        speed = b.speed === 'scheduled' || !q.express ? 'scheduled' : 'express';
+        if (speed === 'scheduled' && !str(b.slot)) fail(400, 'Please choose a delivery time.');
+      }
+      takeStock(priced.lines);
+      const geo = cleanGeo(c.geo);
       const at = nowIso();
       const placedText = channel === 'kiosk' ? 'Order placed on the in-store screen' : channel === 'counter' ? `Order taken at the counter by ${who(user)}` : 'Order placed';
       const o = Object.assign({
         id: env.id(), number: ++D.orderSeq, createdAt: at, updatedAt: at, status: 'new', channel,
         history: [{ status: 'new', at, text: placedText, pub: channel === 'counter' ? 'Order placed at the counter' : placedText, by: channel === 'counter' ? by(user) : null }],
         customer: { name, phone, address: str(c.address, 500), landmark: str(c.landmark, 120), pincode: str(c.pincode, 10), geo },
-        mode, table: str(b.table, 10), slot: str(b.slot, 60), payment, paid: false, note: str(b.note, 500),
+        mode, table: str(b.table, 10), slot: speed === 'express' ? '' : str(b.slot, 60), payment, paid: false, note: str(b.note, 500),
         assignedTo: null, rider: null, trail: [], sharing: false,
       }, priced);
-      // counter orders (and kiosk orders if set) skip the manager's accept step
-      if (channel === 'counter' || (channel === 'kiosk' && cfg.kiosk.autoAccept)) {
+      if (shopper) o.customerId = shopper.id;
+      if (qt && qt.coupon) {
+        o.coupon = { code: qt.coupon.code, title: qt.coupon.title, off: qt.coupon.off, freeDelivery: qt.coupon.freeDelivery, auto: !!qt.coupon.auto };
+        const cp = D.coupons.find(x => x.code === qt.coupon.code); if (cp) cp.uses = (cp.uses || 0) + 1;
+      }
+      if (qt && qt.walletUse) { o.walletUsed = qt.walletUse; credit(shopper, -qt.walletUse, `Used on order #${o.number}`, o.id); }
+      if (quick) {
+        o.speed = speed; o.distanceKm = qt.service.distanceKm;
+        if (speed === 'express') { o.etaMin = qt.service.etaMin; o.promiseAt = new Date(Date.now() + o.etaMin * 60000).toISOString(); }
+      }
+      // counter orders, kiosk orders (if set) and quick-commerce orders (if set) skip the manager's accept step
+      const autoQuick = channel === 'online' && quickOn(cfg) && q.autoAccept;
+      if (channel === 'counter' || (channel === 'kiosk' && cfg.kiosk.autoAccept) || autoQuick) {
         o.status = 'accepted';
-        o.history.push({ status: 'accepted', at, text: channel === 'counter' ? `Order accepted — by ${who(user)}` : 'Order accepted automatically', pub: 'Order accepted', by: channel === 'counter' ? by(user) : null });
+        o.history.push({ status: 'accepted', at, text: channel === 'counter' ? `Order accepted — by ${who(user)}` : autoQuick ? 'Order confirmed automatically' : 'Order accepted automatically', pub: autoQuick ? 'Order confirmed' : 'Order accepted', by: channel === 'counter' ? by(user) : null });
       }
       if (channel === 'counter' && b.paid === true) {
         o.paid = true;
@@ -409,9 +755,11 @@ function createCore(env) {
         const cash = payment === 'cod' && num(b.cashGiven) > 0 ? ` (cash ₹${money(b.cashGiven)}, change ₹${money(num(b.cashGiven) - o.total)})` : '';
         o.history.push({ at, text: `Payment of ₹${rs(o.total)} received${payment === 'upi' ? ' by UPI' : ' in cash'}${cash} — by ${who(user)}`, pub: `Payment of ₹${rs(o.total)} received${payment === 'upi' ? ' by UPI' : ' in cash'}`, by: by(user) });
       }
-      D.orders.unshift(o); env.save();
+      D.orders.unshift(o);
+      if (o.status === 'accepted') assignPending();
+      env.save();
       env.emit('order', { id: o.id, number: o.number, total: o.total, name, channel, status: o.status });
-      return { id: o.id, number: o.number, total: o.total };
+      return { id: o.id, number: o.number, total: o.total, etaMin: o.etaMin || null };
     }
     if (p === '/api/orders' && m === 'GET') {
       need();
@@ -463,6 +811,32 @@ function createCore(env) {
             env.emit('assigned', { id: o.id, number: o.number, riderId: r.id });
           }
         }
+        // packing with a checklist: how many of each item are in the bag
+        if (b.pick) {
+          need('pack');
+          if (!['accepted', 'preparing'].includes(o.status)) fail(409, 'This order is not being packed now.');
+          const i = Math.floor(num(b.pick.i, -1)); if (!o.lines[i]) fail(400, 'Unknown item');
+          o.picked = o.lines.map((l, k) => Math.min(l.qty, Math.max(0, Math.floor(num((o.picked || [])[k])))));
+          o.picked[i] = Math.min(o.lines[i].qty, Math.max(0, Math.floor(num(b.pick.qty))));
+          if (o.status === 'accepted') setStatus(o, user, 'preparing');
+        }
+        // an item isn't on the shelf: take it out of the order (stock and money adjusted, prices kept)
+        if (b.unavailable != null) {
+          need('pack');
+          if (!['new', 'accepted', 'preparing'].includes(o.status)) fail(409, 'Items can only be taken out before the order is packed.');
+          const i = Math.floor(num(b.unavailable, -1)); if (!o.lines[i]) fail(400, 'Unknown item');
+          if (o.lines.length < 2) fail(400, 'This is the only item — cancel the order instead.');
+          const gone = o.lines[i], oldTotal = o.total;
+          giveStock([gone]);
+          const keep = o.lines.filter((_, k) => k !== i);
+          const pr = repriceOrder(o, keep);
+          Object.assign(o, pr);
+          if (o.picked) o.picked.splice(i, 1);
+          const diff = money(oldTotal - o.total);
+          if (o.paid && diff > 0) o.refundDue = money((o.refundDue || 0) + diff);
+          log(o, user, { text: `${gone.qty} × ${gone.name} not available — removed by ${who(user)}. New total ₹${rs(o.total)}`, pub: `${gone.qty} × ${gone.name} was not available and was removed. New total ₹${rs(o.total)}${o.paid && diff > 0 ? ` — ₹${rs(diff)} will be refunded` : ''}` });
+        }
+        if (b.refunded === true && o.refundDue) { need('payment'); log(o, user, { text: `₹${rs(o.refundDue)} refunded to the customer — by ${who(user)}`, pub: `₹${rs(o.refundDue)} refunded to you` }); o.refundDue = 0; }
         if (b.status) setStatus(o, user, b.status);
         if (typeof b.paid === 'boolean' && b.paid !== o.paid) {
           if (!can(user, 'payment') && !isRiderOf(user, o)) fail(403, "Your role can't change payment.");
@@ -578,5 +952,5 @@ function createCore(env) {
   return { handle, publicUser, cleanProduct };
 }
 
-return { gstParts, ROLES, CAN, CASH_TO, can, HttpError, createCore, priceCart, storeIsOpen, statusName, flowFor, distanceM };
+return { gstParts, ROLES, CAN, CASH_TO, can, HttpError, createCore, priceCart, storeIsOpen, statusName, flowFor, distanceM, QUICK_DEFAULTS, quickCfg, quickOn, couponTitle, comboParts, phone10 };
 });

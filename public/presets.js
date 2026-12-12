@@ -45,12 +45,18 @@ window.PRESETS = {
   grocery: {
     label: 'Grocery / Kirana', emoji: '🛒', color: '#0c8a3e',
     blurb: 'Pack sizes (500 g / 1 kg), MRP savings, delivery time slots, minimum order.',
-    tagline: 'Daily essentials delivered to your door',
+    tagline: 'Daily essentials delivered in minutes',
     modes: ['delivery', 'pickup'],
     labels: { variant: 'Pack size', option2: '', addons: '', product: 'item', products: 'Shop', pickup: 'Pick up from store', cta: 'Add' },
     features: { veg: false, slots: true, mrp: true },
     slots: ['8 AM – 11 AM', '11 AM – 2 PM', '4 PM – 7 PM', '7 PM – 9 PM'],
-    delivery: { fee: 25, freeAbove: 499, minOrder: 199, eta: 'Same day' },
+    delivery: { fee: 25, freeAbove: 299, minOrder: 0, eta: '15–30 min' },
+    quick: true, // Blinkit / Instamart style app-shop with delivery in minutes
+    coupons: [
+      { code: 'WELCOME50', kind: 'flat', value: 50, minOrder: 299, firstOrder: true, perUser: 1 },
+      { code: 'FREEDEL', kind: 'freedel', minOrder: 149, title: 'Free delivery on orders above ₹149' },
+      { code: 'SAVE10', kind: 'pct', value: 10, maxOff: 40, minOrder: 400, auto: true },
+    ],
     categories: ['Fruits & Vegetables', 'Dairy & Bakery', 'Atta, Rice & Dal', 'Oil & Masala', 'Snacks', 'Beverages', 'Household'],
     products: [
       { name: 'Onion', category: 'Fruits & Vegetables', price: 35, mrp: 45, emoji: '🧅', variants: [{ name: '1 kg', price: 35 }, { name: '2 kg', price: 68 }, { name: '5 kg', price: 165 }] },
@@ -65,6 +71,12 @@ window.PRESETS = {
       { name: 'Potato Chips', category: 'Snacks', price: 20, emoji: '🥔', unit: '52 g' },
       { name: 'Tea Powder', category: 'Beverages', price: 145, mrp: 160, emoji: '🍵', unit: '250 g' },
       { name: 'Dishwash Liquid', category: 'Household', price: 99, mrp: 115, emoji: '🧴', unit: '500 ml' },
+      { name: 'Farm Eggs', category: 'Dairy & Bakery', price: 42, mrp: 48, emoji: '🥚', unit: '6 pcs', featured: true },
+      { name: 'Paneer', category: 'Dairy & Bakery', price: 90, mrp: 100, emoji: '🧀', unit: '200 g' },
+      { name: 'Namkeen Mixture', category: 'Snacks', price: 50, mrp: 55, emoji: '🥜', unit: '200 g' },
+      { name: 'Cola', category: 'Beverages', price: 40, emoji: '🥤', unit: '750 ml', featured: true },
+      { name: 'Green Chilli', category: 'Fruits & Vegetables', price: 10, mrp: 15, emoji: '🌶️', unit: '100 g' },
+      { name: 'Detergent Powder', category: 'Household', price: 115, mrp: 130, emoji: '🧺', unit: '1 kg' },
     ],
   },
   bakery: {
@@ -150,6 +162,7 @@ window.presetConfig = function (key) {
     payments: ['cod'],
     upiId: '',
     tax: { enabled: false, rate: pr.gstRate || 5, inclusive: key !== 'food', gstin: '' },
+    quick: { enabled: !!pr.quick },
     fssai: '',
     hours: { enabled: false, open: '09:00', close: '22:00' },
     acceptingOrders: true,

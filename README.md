@@ -13,6 +13,29 @@ A self-hosted online store for **any kind of shop**. When you open it for the fi
 
 You can change every setting, label and category later. You can also start over with a different business type.
 
+## ⚡ Quick commerce mode (Blinkit / Instamart / Swiggy style)
+Switch it on in **Settings → Quick commerce**. New grocery stores get it on by default. The shop turns into a quick-delivery app:
+
+**What customers see**
+- A big **“Delivery in 12 minutes”** header. The time comes from the customer's distance to your shop and how busy your delivery boys are.
+- **Location check**: they tap “Use my current location”, and the app tells them whether you deliver there (for example, within 3 km). Farther away, they can still pick up from the store.
+- A home screen with banners, offer coupons, **Buy again**, a **Shop by category** grid, Bestsellers, **Combo deals**, Top deals and a row for each category.
+- A category page with the categories down the side (like Blinkit), quick **ADD / − 1 +** buttons, % OFF badges and a floating cart bar.
+- **One-page cart and checkout**: delivery now (express) or a scheduled time slot, coupons, wallet, address with a map pin, and a bill showing how much they save. A **small cart fee** is added below a set amount.
+- **Accounts with mobile number + PIN**: saved addresses, order history with **Reorder**, a **wallet** with cashback after every delivered order, and **Refer & earn** (share a code on WhatsApp; both people get wallet money after the friend's first order is delivered).
+- A tracking page with an **“Arriving in 9 minutes”** countdown, the delivery boy on the live map, and **“Delivered in 13 minutes”** at the end.
+
+**What staff get**
+- **Orders confirm themselves** and go to the **next free delivery boy** automatically (you can switch either off). Delivery boys have an **On duty / Off duty** switch. Orders show **“due in 6 min” / “late 3 min”**.
+- **Packing checklist** (Orders → 📦 Start packing): tick each item, or **scan barcodes** with a USB/Bluetooth scanner or the phone camera. The order can only be marked packed once every item is ticked. If an item isn't on the shelf, tap **Not available — remove**. The total is worked out again and the customer sees it; if they already paid, a refund reminder appears.
+- **Offers tab**: coupons (₹ off, % off with a maximum, free delivery, minimum order, first order only, uses per customer, expiry date, applied automatically or by code), plus a **Customers** list with each person's wallet. The owner can add money to a wallet or take it out.
+- **Combo packs**: in Products → Edit, a product can be made up of other products. Stock comes off each item inside it.
+- Coupon and wallet discounts are spread across the items, so **GST is charged on the discounted price**. Invoices show the discount, and Dukaan bills use the discounted price.
+
+**Settings → Quick commerce**: shop location (tap “I'm at the shop”), delivery radius, packing time and minutes per km, express and scheduled delivery, small cart fee, auto-confirm and auto-assign, orders per delivery boy, wallet cashback % and the most an order can be paid from the wallet, referral rewards, and home banners. Category icons are set in Settings → Categories.
+
+> Mobile numbers are not checked by OTP (that would need a paid SMS service). The PIN protects each wallet, and referral rewards are only paid after a real delivery.
+
 ## What customers get
 - A store page with search, categories, bestsellers, product photos, and MRP discounts
 - A cart, plus checkout with Delivery / Pickup / Dine-in, address, time slot and a note
